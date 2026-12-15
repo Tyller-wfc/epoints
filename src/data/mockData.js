@@ -224,6 +224,11 @@ export const getServiceCenter = async () => {
   return parseResponse(res);
 };
 
+export const getArchivedServiceRecords = async (page = 1, pageSize = 20) => {
+  const res = await fetch(`${API_BASE}/service-center/archives?page=${page}&pageSize=${pageSize}`, { headers: authHeaders() });
+  return parseResponse(res);
+};
+
 export const createExternalCustomer = async (data) => postJson('/service-center/customers', data);
 export const createServiceRecord = async (data, files = []) => postForm('/service-center/records', data, files);
 export const updateServiceRecord = async (recordId, data) => putJson(`/service-center/records/${recordId}`, data);

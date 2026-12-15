@@ -33,6 +33,8 @@ describe('CustomerServiceService createRecord notifications', () => {
   const mockRecordRepo = {
     find: jest.fn(),
     findOne: jest.fn(),
+    findAndCount: jest.fn(),
+    count: jest.fn(),
     save: jest.fn(),
   };
   const mockParticipantRepo = {
@@ -618,6 +620,54 @@ describe('CustomerServiceService createRecord notifications', () => {
           reason: expect.stringContaining('从 100 eP 修改为 200 eP 重新核算'),
         }),
       );
+    });
+  });
+
+  describe('getCenter and getArchivedRecords performance optimization', () => {
+    it('projects only required columns on users and missions and returns archivedCount without loading archived records', async () => {
+      const admin = { id: 'u-2', name: '管理员', role: '管理员', roleType: 'Admin', availability: 'Available', enabled: true };
+      mockEmptyCenter(admin, [admin]);
+      mockRecordRepo.count.mockResolvedValue(42);
+
+      const center = await service.getCenter('u-2');
+
+      expect(mockUserRepo.find).toHaveBeenCalledWith({
+        select: ['id', 'name', 'role', 'availability', 'enabled'],
+      });
+      expect(mockMissionRepo.find).toHaveBeenCalledWith({
+        select: ['id', 'title', 'base_points', 'status', 'assigned_to'],
+      });
+      expect(center.archivedCount).toBe(42);
+      expect(center.archivedLoaded).toBe(false);
+    });
+
+    it('paginates archived service records with hasMore flag', async () => {
+      const admin = { id: 'u-2', name: '管理员', role: '管理员', roleType: 'Admin', availability: 'Available', enabled: true };
+      const archivedItem = { id: 'sr-old-1', customerId: 'c-1', title: '历史工单', status: 'Completed', createdAt: new Date() };
+      mockUserRepo.findOne.mockResolvedValue(admin);
+      mockRecordRepo.findAndCount.mockResolvedValue([[archivedItem], 25]);
+      mockCustomerRepo.createQueryBuilder.mockReturnValue({
+        addSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([{ id: 'c-1', name: '客户A', organization: 'Org', contactName: '张三', contactPhoneEncrypted: null, servicePreferences: null, enabled: true }]),
+      });
+      mockParticipantRepo.find.mockResolvedValue([]);
+      mockFeedbackRepo.find.mockResolvedValue([]);
+      mockMissionLinkRepo.find.mockResolvedValue([]);
+      mockAttachmentRepo.find.mockResolvedValue([]);
+
+      const page1 = await service.getArchivedRecords('u-2', 1, 20);
+
+      expect(mockRecordRepo.findAndCount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          skip: 0,
+          take: 20,
+          order: { createdAt: 'DESC' },
+        }),
+      );
+      expect(page1.records).toHaveLength(1);
+      expect(page1.total).toBe(25);
+      expect(page1.hasMore).toBe(true);
     });
   });
 });

@@ -18,6 +18,10 @@ import { ServiceMissionLink } from './entities/service-mission-link.entity';
 import { Attachment } from './entities/attachment.entity';
 import { StorageService } from './storage.service';
 
+const ACTIVE_RECORD_STATUSES = ['New', 'Accepted', 'In Progress', 'Returned', 'Reopened', 'Pending Evaluation'];
+const ARCHIVED_RECORD_STATUSES = ['Completed', 'Evaluated', 'Cancelled'];
+const SERVICE_LEDGER_SOURCE_TYPES = ['service_standalone', 'mission_service_adjustment'];
+
 const TRANSITIONS: Record<string, string[]> = {
   New: ['Accepted', 'Returned', 'In Progress', 'Cancelled'],
   Accepted: ['Pending Evaluation', 'Cancelled'],
@@ -64,7 +68,45 @@ export class CustomerServiceService implements OnApplicationBootstrap {
   ) {}
 
   async onApplicationBootstrap() {
+    await this.ensurePerformanceIndexes();
     await this.syncUnappliedServicePoints();
+  }
+
+  async ensurePerformanceIndexes() {
+    if (typeof this.dataSource?.query !== 'function') return;
+    const indexSpecs: Array<{ table: string; name: string; columns: string }> = [
+      { table: 'service_participants', name: 'idx_sp_record_user', columns: '(`service_record_id`, `user_id`)' },
+      { table: 'service_participants', name: 'idx_sp_user', columns: '(`user_id`)' },
+      { table: 'service_records', name: 'idx_sr_status_created', columns: '(`status`, `created_at`)' },
+      { table: 'service_records', name: 'idx_sr_created_by', columns: '(`created_by`)' },
+      { table: 'service_feedback', name: 'idx_sf_record_occurred', columns: '(`service_record_id`, `occurred_at`)' },
+      { table: 'service_evaluations', name: 'idx_se_participant_eval', columns: '(`participant_id`, `evaluated_at`)' },
+      { table: 'service_evaluations', name: 'idx_se_record', columns: '(`service_record_id`)' },
+      { table: 'service_mission_links', name: 'idx_sml_record', columns: '(`service_record_id`)' },
+      { table: 'attachments', name: 'idx_att_owner_created', columns: '(`owner_type`, `owner_id`, `created_at`)' },
+      { table: 'point_ledgers', name: 'idx_pl_user_source_created', columns: '(`user_id`, `source_type`, `created_at`)' },
+    ];
+    try {
+      const existing = await this.dataSource.query(
+        `SELECT TABLE_NAME AS tableName, INDEX_NAME AS indexName
+         FROM information_schema.statistics
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME IN ('service_participants', 'service_records', 'service_feedback', 'service_evaluations', 'service_mission_links', 'attachments', 'point_ledgers')`,
+      );
+      const existingSet = new Set(
+        (existing || []).map((row: any) => `${row.tableName}:${row.indexName}`),
+      );
+      for (const spec of indexSpecs) {
+        if (existingSet.has(`${spec.table}:${spec.name}`)) continue;
+        try {
+          await this.dataSource.query(`CREATE INDEX \`${spec.name}\` ON \`${spec.table}\` ${spec.columns}`);
+        } catch (err) {
+          // Ignore duplicate or missing table errors in heterogeneous environments
+        }
+      }
+    } catch (error) {
+      console.warn('ensurePerformanceIndexes warning:', error instanceof Error ? error.message : error);
+    }
   }
 
   async syncUnappliedServicePoints() {
@@ -104,62 +146,162 @@ export class CustomerServiceService implements OnApplicationBootstrap {
     }
   }
 
-  async getCenter(requesterId: string) {
-    await this.epointsService.autoUpdateActiveDuty();
-    const requester = await this.requireUser(requesterId);
-    const allParticipants = await this.participantRepo.find();
-    const records = (await this.recordRepo.find({ order: { createdAt: 'DESC' } }))
-      .filter((item) => {
-        if (requester.roleType === 'Admin' || requester.roleType === 'Observer') return true;
-        const isParticipant = allParticipants.some((p) => p.serviceRecordId === item.id && p.userId === requesterId);
-        
-        if (['New', 'Accepted', 'In Progress', 'Returned', 'Reopened'].includes(item.status)) {
-          return isParticipant;
-        }
-        
-        const isCreator = item.createdBy === requesterId;
-        return isParticipant || isCreator;
-      });
-    const recordIds = records.map((item) => item.id);
-    const participants = allParticipants.filter((item) => recordIds.includes(item.serviceRecordId));
+  private buildRecordVisibilityWhere(
+    isPrivileged: boolean,
+    requesterId: string,
+    participatedRecordIds: string[],
+    statuses: string[],
+    allowCreatorPendingOnly = false,
+  ) {
+    if (isPrivileged) {
+      return { status: In(statuses) };
+    }
+    const creatorCondition = allowCreatorPendingOnly
+      ? { createdBy: requesterId, status: 'Pending Evaluation' }
+      : { createdBy: requesterId, status: In(statuses) };
+    if (!participatedRecordIds.length) {
+      return creatorCondition;
+    }
+    return [
+      { id: In(participatedRecordIds), status: In(statuses) },
+      creatorCondition,
+    ];
+  }
+
+  private async getServicePointsTotal(requesterId: string): Promise<number> {
+    if (typeof this.ledgerRepo.createQueryBuilder === 'function') {
+      const row = await this.ledgerRepo
+        .createQueryBuilder('ledger')
+        .select('COALESCE(SUM(ledger.pointsDelta), 0)', 'total')
+        .where('ledger.userId = :userId', { userId: requesterId })
+        .andWhere('ledger.sourceType IN (:...sourceTypes)', { sourceTypes: SERVICE_LEDGER_SOURCE_TYPES })
+        .getRawOne();
+      return Number(row?.total || 0);
+    }
+    const ledger = await this.ledgerRepo.find({
+      select: ['sourceType', 'pointsDelta'],
+      where: { userId: requesterId },
+    });
+    return ledger
+      .filter((item) => SERVICE_LEDGER_SOURCE_TYPES.includes(item.sourceType))
+      .reduce((sum, item) => sum + item.pointsDelta, 0);
+  }
+
+  private async loadRecordRelations(recordIds: string[]) {
+    if (!recordIds.length) {
+      return {
+        participants: [] as ServiceParticipant[],
+        feedback: [] as ServiceFeedback[],
+        evaluations: [] as ServiceEvaluation[],
+        links: [] as ServiceMissionLink[],
+        attachmentMap: new Map<string, ReturnType<CustomerServiceService['serializeAttachment']>[]>(),
+      };
+    }
+    const participants = (await this.participantRepo.find({ where: { serviceRecordId: In(recordIds) } })) || [];
     const participantIds = participants.map((item) => item.id);
-    const [customers, feedback, evaluations, users, ledger, activeDuty, links, missions, attachments] = await Promise.all([
-      this.customerRepo.createQueryBuilder('customer').addSelect('customer.contactPhoneEncrypted').getMany(),
-      recordIds.length ? this.feedbackRepo.find({ where: { serviceRecordId: In(recordIds) }, order: { occurredAt: 'DESC' } }) : [],
+    const [feedback, evaluations, links, attachments] = await Promise.all([
+      this.feedbackRepo.find({ where: { serviceRecordId: In(recordIds) }, order: { occurredAt: 'DESC' } }),
       participantIds.length ? this.evaluationRepo.find({ where: { participantId: In(participantIds) }, order: { evaluatedAt: 'DESC' } }) : [],
-      this.userRepo.find(),
-      this.ledgerRepo.find({ where: { userId: requesterId }, order: { createdAt: 'DESC' } }),
-      this.dutyRepo.findOne({ where: { is_active: true } }),
-      recordIds.length ? this.missionLinkRepo.find({ where: { serviceRecordId: In(recordIds) } }) : [],
-      this.missionRepo.find(),
-      recordIds.length ? this.attachmentRepo.find({ where: { ownerType: 'service', ownerId: In(recordIds) }, order: { createdAt: 'ASC' } }) : [],
+      this.missionLinkRepo.find({ where: { serviceRecordId: In(recordIds) } }),
+      this.attachmentRepo.find({ where: { ownerType: 'service', ownerId: In(recordIds) }, order: { createdAt: 'ASC' } }),
     ]);
-    const customerIds = new Set(records.map((item) => item.customerId));
     const attachmentMap = new Map<string, ReturnType<CustomerServiceService['serializeAttachment']>[]>();
-    for (const attachment of attachments) {
+    for (const attachment of attachments || []) {
       const list = attachmentMap.get(attachment.ownerId) || [];
       list.push(this.serializeAttachment(attachment));
       attachmentMap.set(attachment.ownerId, list);
     }
     return {
+      participants,
+      feedback: feedback || [],
+      evaluations: evaluations || [],
+      links: links || [],
+      attachmentMap,
+    };
+  }
+
+  private serializeCustomers(customers: ExternalCustomer[]) {
+    return customers.map((item) => ({
+      id: item.id,
+      name: item.name,
+      organization: item.organization,
+      contactName: item.contactName,
+      contactPhoneMasked: this.piiService.mask(this.piiService.decrypt(item.contactPhoneEncrypted)),
+      servicePreferences: item.servicePreferences,
+      enabled: item.enabled,
+    }));
+  }
+
+  async getCenter(requesterId: string) {
+    const [, requester] = await Promise.all([
+      this.epointsService.autoUpdateActiveDuty(),
+      this.requireUser(requesterId),
+    ]);
+    const isPrivileged = requester.roleType === 'Admin' || requester.roleType === 'Observer';
+
+    const ownParticipants = (await this.participantRepo.find({
+      select: ['id', 'serviceRecordId', 'userId'],
+      where: { userId: requesterId },
+    })) || [];
+    const participatedRecordIds = [...new Set(ownParticipants.map((item) => item.serviceRecordId))];
+    const ownParticipantIds = ownParticipants.map((item) => item.id);
+
+    const activeWhere = this.buildRecordVisibilityWhere(isPrivileged, requesterId, participatedRecordIds, ACTIVE_RECORD_STATUSES, true);
+    const archivedWhere = this.buildRecordVisibilityWhere(isPrivileged, requesterId, participatedRecordIds, ARCHIVED_RECORD_STATUSES, false);
+
+    const [rawRecords, archivedCount, users, servicePointsTotal, rawOwnEvaluations, activeDuty, missions] = await Promise.all([
+      this.recordRepo.find({ where: activeWhere, order: { createdAt: 'DESC' } }),
+      typeof this.recordRepo.count === 'function'
+        ? this.recordRepo.count({ where: archivedWhere })
+        : Promise.resolve(0),
+      this.userRepo.find({ select: ['id', 'name', 'role', 'availability', 'enabled'] }),
+      this.getServicePointsTotal(requesterId),
+      ownParticipantIds.length
+        ? this.evaluationRepo.find({ select: ['participantId', 'totalScore'], where: { participantId: In(ownParticipantIds) } })
+        : Promise.resolve([] as ServiceEvaluation[]),
+      this.dutyRepo.findOne({ where: { is_active: true } }),
+      this.missionRepo.find({ select: ['id', 'title', 'base_points', 'status', 'assigned_to'] }),
+    ]);
+
+    const records = rawRecords || [];
+    const ownEvaluations = rawOwnEvaluations || [];
+    const recordIds = records.map((item) => item.id);
+    const customerIds = [...new Set(records.map((item) => item.customerId))];
+
+    const fetchCustomers = async () => {
+      if (!isPrivileged && !customerIds.length) return [] as ExternalCustomer[];
+      const customerQuery = this.customerRepo.createQueryBuilder('customer').addSelect('customer.contactPhoneEncrypted');
+      if (!isPrivileged && customerIds.length && typeof customerQuery.where === 'function') {
+        customerQuery.where('customer.id IN (:...customerIds)', { customerIds });
+      }
+      return (await customerQuery.getMany()) || [];
+    };
+
+    const [customers, relations] = await Promise.all([
+      fetchCustomers(),
+      this.loadRecordRelations(recordIds),
+    ]);
+
+    const { participants, feedback, evaluations, links, attachmentMap } = relations;
+    return {
       currentUserId: requesterId,
-      customers: customers.filter((item) => requester.roleType === 'Admin' || requester.roleType === 'Observer' || customerIds.has(item.id)).map((item) => ({
-        id: item.id,
-        name: item.name,
-        organization: item.organization,
-        contactName: item.contactName,
-        contactPhoneMasked: this.piiService.mask(this.piiService.decrypt(item.contactPhoneEncrypted)),
-        servicePreferences: item.servicePreferences,
-        enabled: item.enabled,
-      })),
+      customers: this.serializeCustomers(customers),
       records: records.map((record) => ({ ...record, attachments: attachmentMap.get(record.id) || [] })),
+      archivedCount,
+      archivedLoaded: false,
       participants,
       feedback,
       evaluations,
       missionLinks: links,
       missions: missions.map(({ id, title, base_points, status, assigned_to }) => ({ id, title, base_points, status, assigned_to })),
       users: users.map(({ id, name, role, availability, enabled }) => ({ id, name, role, availability, enabled })),
-      mySummary: this.buildSummary(requesterId, participants, evaluations, ledger),
+      mySummary: {
+        participatedCount: ownParticipantIds.length,
+        evaluatedCount: ownEvaluations.length,
+        averageScore: ownEvaluations.length ? Math.round(ownEvaluations.reduce((sum, item) => sum + item.totalScore, 0) / ownEvaluations.length) : 0,
+        excellentCount: ownEvaluations.filter((item) => item.totalScore >= 90).length,
+        servicePoints: servicePointsTotal,
+      },
       canManage: requester.roleType === 'Admin',
       activeDutyUserId: activeDuty?.user_id || null,
       policy: {
@@ -168,6 +310,53 @@ export class CustomerServiceService implements OnApplicationBootstrap {
         restProtection: '非值班人员在休息和休假期间不承担即时响应义务，不得因此扣分。',
         servicePrinciples: ['专业', '热情', '主动', '公平', '个性化'],
       },
+    };
+  }
+
+  async getArchivedRecords(requesterId: string, page = 1, pageSize = 20) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safePageSize = Math.min(50, Math.max(1, Number(pageSize) || 20));
+    const requester = await this.requireUser(requesterId);
+    const isPrivileged = requester.roleType === 'Admin' || requester.roleType === 'Observer';
+
+    let participatedRecordIds: string[] = [];
+    if (!isPrivileged) {
+      const ownParticipants = await this.participantRepo.find({
+        select: ['serviceRecordId'],
+        where: { userId: requesterId },
+      });
+      participatedRecordIds = [...new Set(ownParticipants.map((item) => item.serviceRecordId))];
+    }
+
+    const archivedWhere = this.buildRecordVisibilityWhere(isPrivileged, requesterId, participatedRecordIds, ARCHIVED_RECORD_STATUSES, false);
+    const [records, total] = await this.recordRepo.findAndCount({
+      where: archivedWhere,
+      order: { createdAt: 'DESC' },
+      skip: (safePage - 1) * safePageSize,
+      take: safePageSize,
+    });
+
+    const recordIds = records.map((item) => item.id);
+    const customerIds = [...new Set(records.map((item) => item.customerId))];
+    const [customers, relations] = await Promise.all([
+      customerIds.length
+        ? this.customerRepo.createQueryBuilder('customer').addSelect('customer.contactPhoneEncrypted').where('customer.id IN (:...customerIds)', { customerIds }).getMany()
+        : Promise.resolve([] as ExternalCustomer[]),
+      this.loadRecordRelations(recordIds),
+    ]);
+
+    const { participants, feedback, evaluations, links, attachmentMap } = relations;
+    return {
+      records: records.map((record) => ({ ...record, attachments: attachmentMap.get(record.id) || [] })),
+      customers: this.serializeCustomers(customers),
+      participants,
+      feedback,
+      evaluations,
+      missionLinks: links,
+      total,
+      page: safePage,
+      pageSize: safePageSize,
+      hasMore: safePage * safePageSize < total,
     };
   }
 

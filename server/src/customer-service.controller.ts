@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Req, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Query, Req, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { CustomerServiceService } from './customer-service.service';
@@ -15,6 +15,15 @@ export class CustomerServiceController {
   @Get()
   getCenter(@Req() request: any) {
     return this.service.getCenter(request.user.sub);
+  }
+
+  @Get('archives')
+  getArchivedRecords(
+    @Req() request: any,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    return this.service.getArchivedRecords(request.user.sub, Number(page) || 1, Number(pageSize) || 20);
   }
 
   @Post('customers')

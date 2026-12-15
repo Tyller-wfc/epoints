@@ -4,6 +4,7 @@ import {
   addServiceFeedback,
   createExternalCustomer,
   createServiceRecord,
+  getArchivedServiceRecords,
   getServiceCenter,
   transitionServiceRecord,
   updateServiceRecord,
@@ -96,9 +97,34 @@ const transitionLabels = {
 
 // defaultScores was removed as it's no longer needed for manual evaluation
 
-export default function CustomerServiceCenter({ showToast, onStateChange }) {
-  const [data, setData] = useState(null);
-  const [selectedId, setSelectedId] = useState(null);
+const ARCHIVED_STATUS_SET = new Set(['Completed', 'Evaluated', 'Cancelled']);
+
+const mergeUniqueById = (existing = [], incoming = []) => {
+  const map = new Map();
+  for (const item of existing) map.set(item.id, item);
+  for (const item of incoming) map.set(item.id, item);
+  return Array.from(map.values());
+};
+
+const mergeCenterWithArchived = (freshCenter, prevCenter) => {
+  const prevArchivedRecords = (prevCenter?.records || []).filter((r) => ARCHIVED_STATUS_SET.has(r.status));
+  if (!prevArchivedRecords.length) return freshCenter;
+  const freshIds = new Set((freshCenter.records || []).map((r) => r.id));
+  const keptArchived = prevArchivedRecords.filter((r) => !freshIds.has(r.id));
+  return {
+    ...freshCenter,
+    records: [...(freshCenter.records || []), ...keptArchived],
+    customers: mergeUniqueById(prevCenter?.customers, freshCenter.customers),
+    participants: mergeUniqueById(prevCenter?.participants, freshCenter.participants),
+    feedback: mergeUniqueById(prevCenter?.feedback, freshCenter.feedback),
+    evaluations: mergeUniqueById(prevCenter?.evaluations, freshCenter.evaluations),
+    missionLinks: mergeUniqueById(prevCenter?.missionLinks, freshCenter.missionLinks),
+  };
+};
+
+export default function CustomerServiceCenter({ showToast, onStateChange, cachedData = null, onCacheChange }) {
+  const [data, setData] = useState(() => cachedData || null);
+  const [selectedId, setSelectedId] = useState(() => cachedData?.records?.[0]?.id || null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [showCustomerForm, setShowCustomerForm] = useState(false);
@@ -160,11 +186,19 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
     }
   }, [editingRecordId, selectedId]);
 
+  const updateData = (updater) => {
+    setData((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      onCacheChange?.(next);
+      return next;
+    });
+  };
+
   const load = async () => {
     try {
       const result = await getServiceCenter();
-      setData(result);
-      setSelectedId((current) => current && result.records.some((item) => item.id === current) ? current : result.records[0]?.id || null);
+      updateData((prev) => mergeCenterWithArchived(result, prev));
+      setSelectedId((current) => current || result.records[0]?.id || null);
     } catch (requestError) {
       setError(requestError.message);
     }
@@ -182,6 +216,10 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
   const evaluations = data?.evaluations || [];
 
   const [archiveExpanded, setArchiveExpanded] = useState(false);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveLoaded, setArchiveLoaded] = useState(() => Boolean(cachedData?.archivedLoaded));
+  const [archivePage, setArchivePage] = useState(0);
+  const [archiveHasMore, setArchiveHasMore] = useState(false);
 
   const activeRecords = useMemo(() => {
     return (data?.records || []).filter(
@@ -195,6 +233,45 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
     );
   }, [data]);
 
+  const archivedTotal = Math.max(data?.archivedCount || 0, archivedRecords.length);
+
+  const loadArchivePage = async (pageToLoad = 1) => {
+    if (archiveLoading) return;
+    setArchiveLoading(true);
+    try {
+      const res = await getArchivedServiceRecords(pageToLoad, 20);
+      updateData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          archivedLoaded: true,
+          archivedCount: res.total ?? prev.archivedCount,
+          records: mergeUniqueById(prev.records, res.records),
+          customers: mergeUniqueById(prev.customers, res.customers),
+          participants: mergeUniqueById(prev.participants, res.participants),
+          feedback: mergeUniqueById(prev.feedback, res.feedback),
+          evaluations: mergeUniqueById(prev.evaluations, res.evaluations),
+          missionLinks: mergeUniqueById(prev.missionLinks, res.missionLinks),
+        };
+      });
+      setArchiveLoaded(true);
+      setArchivePage(res.page || pageToLoad);
+      setArchiveHasMore(Boolean(res.hasMore));
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setArchiveLoading(false);
+    }
+  };
+
+  const handleToggleArchive = () => {
+    const nextExpanded = !archiveExpanded;
+    setArchiveExpanded(nextExpanded);
+    if (nextExpanded && !archiveLoaded && !archiveLoading) {
+      loadArchivePage(1);
+    }
+  };
+
   useEffect(() => {
     if (selectedId && archivedRecords.some((r) => r.id === selectedId)) {
       setArchiveExpanded(true);
@@ -206,7 +283,7 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
     setError('');
     try {
       const result = await operation();
-      setData(result);
+      updateData((prev) => mergeCenterWithArchived(result, prev));
       setSelectedId((current) => current || result.records[0]?.id || null);
       onStateChange?.();
       return true;
@@ -478,7 +555,7 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
 
       <section className="service-workspace">
         <div className="service-list">
-          {data.records.length === 0 && <div className="service-empty">暂无服务记录</div>}
+          {activeRecords.length === 0 && archivedTotal === 0 && <div className="service-empty">暂无服务记录</div>}
           
           {activeRecords.length > 0 && (
             <div className="service-group">
@@ -498,18 +575,21 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
             </div>
           )}
 
-          {archivedRecords.length > 0 && (
+          {archivedTotal > 0 && (
             <div className="service-group archived">
               <button 
                 type="button" 
                 className="service-group-header-btn" 
-                onClick={() => setArchiveExpanded(!archiveExpanded)}
+                onClick={handleToggleArchive}
               >
-                <span>已归档服务 ({archivedRecords.length})</span>
+                <span>已归档服务 ({archivedTotal})</span>
                 <span className="chevron-icon">{archiveExpanded ? '▼' : '▶'}</span>
               </button>
               {archiveExpanded && (
                 <div className="service-group-list">
+                  {archiveLoading && archivedRecords.length === 0 && (
+                    <div className="service-muted" style={{ padding: '8px 10px' }}>正在载入已归档记录...</div>
+                  )}
                   {archivedRecords.map((record) => (
                     <button 
                       key={record.id} 
@@ -520,6 +600,17 @@ export default function CustomerServiceCenter({ showToast, onStateChange }) {
                       <span><strong>{record.title}</strong><small>{customerById.get(record.customerId)?.name} · {statusLabels[record.status] || record.status}</small></span>
                     </button>
                   ))}
+                  {archiveHasMore && (
+                    <button
+                      type="button"
+                      className="cyber-btn small"
+                      style={{ marginTop: 6 }}
+                      disabled={archiveLoading}
+                      onClick={() => loadArchivePage(archivePage + 1)}
+                    >
+                      {archiveLoading ? '加载中...' : '加载更多已归档服务'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

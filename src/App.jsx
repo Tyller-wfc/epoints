@@ -52,6 +52,7 @@ import { Shield, LayoutDashboard, Target, ShoppingBag, ShieldAlert, Settings, Al
 
 function App() {
   const [state, setState] = useState(null);
+  const [serviceCenterCache, setServiceCenterCache] = useState(null);
   const [sessionStatus, setSessionStatus] = useState('loading');
   const [activeTab, setActiveTab] = useState(() => {
     const tabParam = new URLSearchParams(window.location.search).get('tab');
@@ -90,6 +91,7 @@ function App() {
   const handleLogout = () => {
     logout();
     setState(null);
+    setServiceCenterCache(null);
     setActiveTab('dashboard');
     setSessionStatus('anonymous');
   };
@@ -482,7 +484,12 @@ function App() {
           />
         )}
         {activeTab === 'service' && (
-          <CustomerServiceCenter showToast={showToast} onStateChange={refreshAppState} />
+          <CustomerServiceCenter
+            showToast={showToast}
+            onStateChange={refreshAppState}
+            cachedData={serviceCenterCache}
+            onCacheChange={setServiceCenterCache}
+          />
         )}
         {activeTab === 'admin' && isAdmin && (
           <AdminConsole 

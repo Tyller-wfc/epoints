@@ -30,6 +30,9 @@ import * as bcrypt from 'bcryptjs';
 @Injectable()
 export class EpointsService {
   private currentUserId = 'u-2'; // System owner: Wang Fangchao
+  private lastDutyCheckAt = 0;
+  private dutyCheckPromise: Promise<void> | null = null;
+  private readonly DUTY_CHECK_TTL_MS = 30_000;
 
   constructor(
     @InjectRepository(User) private readonly userRepo: Repository<User>,
@@ -1214,43 +1217,59 @@ export class EpointsService {
     return null;
   }
 
-  async autoUpdateActiveDuty() {
-    const duties = await this.dutyRepo.find();
-    if (duties.length === 0) return;
-
-    const matchedDuty = this.getScheduledDutyForTime(duties, new Date());
-
-    if (matchedDuty) {
-      const lastActiveSetting = await this.settingRepo.findOne({ where: { key: 'last_auto_activated_duty_id' } });
-      const lastActiveId = lastActiveSetting?.value || '';
-
-      if (matchedDuty.id !== lastActiveId) {
-        let onDutyName = '未分配';
-        for (const d of duties) {
-          const newActive = d.id === matchedDuty.id;
-          if (d.is_active !== newActive) {
-            d.is_active = newActive;
-            await this.dutyRepo.save(d);
-          }
-          if (newActive) {
-            const u = await this.userRepo.findOne({ where: { id: d.user_id } });
-            if (u) onDutyName = u.name;
-          }
-        }
-
-        if (!lastActiveSetting) {
-          await this.settingRepo.save(this.settingRepo.create({ key: 'last_auto_activated_duty_id', value: matchedDuty.id }));
-        } else {
-          lastActiveSetting.value = matchedDuty.id;
-          await this.settingRepo.save(lastActiveSetting);
-        }
-
-        await this.pushFeed('system', `【值班交接】系统根据排班表自动完成交接班，当前在岗技术值班员：${onDutyName}。`);
-      }
+  async autoUpdateActiveDuty(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastDutyCheckAt < this.DUTY_CHECK_TTL_MS) {
+      return;
     }
+    if (this.dutyCheckPromise) {
+      return this.dutyCheckPromise;
+    }
+    this.dutyCheckPromise = (async () => {
+      try {
+        const duties = await this.dutyRepo.find();
+        if (duties.length === 0) return;
+
+        const matchedDuty = this.getScheduledDutyForTime(duties, new Date());
+
+        if (matchedDuty) {
+          const lastActiveSetting = await this.settingRepo.findOne({ where: { key: 'last_auto_activated_duty_id' } });
+          const lastActiveId = lastActiveSetting?.value || '';
+
+          if (matchedDuty.id !== lastActiveId) {
+            let onDutyName = '未分配';
+            for (const d of duties) {
+              const newActive = d.id === matchedDuty.id;
+              if (d.is_active !== newActive) {
+                d.is_active = newActive;
+                await this.dutyRepo.save(d);
+              }
+              if (newActive) {
+                const u = await this.userRepo.findOne({ where: { id: d.user_id } });
+                if (u) onDutyName = u.name;
+              }
+            }
+
+            if (!lastActiveSetting) {
+              await this.settingRepo.save(this.settingRepo.create({ key: 'last_auto_activated_duty_id', value: matchedDuty.id }));
+            } else {
+              lastActiveSetting.value = matchedDuty.id;
+              await this.settingRepo.save(lastActiveSetting);
+            }
+
+            await this.pushFeed('system', `【值班交接】系统根据排班表自动完成交接班，当前在岗技术值班员：${onDutyName}。`);
+          }
+        }
+        this.lastDutyCheckAt = Date.now();
+      } finally {
+        this.dutyCheckPromise = null;
+      }
+    })();
+    return this.dutyCheckPromise;
   }
 
   async setActiveDuty(requesterId: string, dutyId: string) {
+    this.lastDutyCheckAt = 0;
     await this.assertAdmin(requesterId);
     const duties = await this.dutyRepo.find();
     let onDutyName = '未分配';
