@@ -1082,7 +1082,7 @@ export default function AdminConsole({ state, onVerifyMission, onUpdateMultiplie
     <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '24px' }}>
 
       {/* 待验证成果 & 待发放福利 */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '24px' }}>
+      <div style={{ order: -3, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: '24px' }}>
 
         {/* 成果审核 */}
         <div className="glass-panel" style={{ padding: '24px' }}>
