@@ -179,7 +179,7 @@ export class CustomerServiceService implements OnApplicationBootstrap {
       return Number(row?.total || 0);
     }
     const ledger = await this.ledgerRepo.find({
-      select: ['sourceType', 'pointsDelta'],
+      select: { sourceType: true, pointsDelta: true },
       where: { userId: requesterId },
     });
     return ledger
@@ -240,7 +240,7 @@ export class CustomerServiceService implements OnApplicationBootstrap {
     const isPrivileged = requester.roleType === 'Admin' || requester.roleType === 'Observer';
 
     const ownParticipants = (await this.participantRepo.find({
-      select: ['id', 'serviceRecordId', 'userId'],
+      select: { id: true, serviceRecordId: true, userId: true },
       where: { userId: requesterId },
     })) || [];
     const participatedRecordIds = [...new Set(ownParticipants.map((item) => item.serviceRecordId))];
@@ -254,13 +254,13 @@ export class CustomerServiceService implements OnApplicationBootstrap {
       typeof this.recordRepo.count === 'function'
         ? this.recordRepo.count({ where: archivedWhere })
         : Promise.resolve(0),
-      this.userRepo.find({ select: ['id', 'name', 'role', 'availability', 'enabled'] }),
+      this.userRepo.find({ select: { id: true, name: true, role: true, availability: true, enabled: true } }),
       this.getServicePointsTotal(requesterId),
       ownParticipantIds.length
-        ? this.evaluationRepo.find({ select: ['participantId', 'totalScore'], where: { participantId: In(ownParticipantIds) } })
+        ? this.evaluationRepo.find({ select: { participantId: true, totalScore: true }, where: { participantId: In(ownParticipantIds) } })
         : Promise.resolve([] as ServiceEvaluation[]),
       this.dutyRepo.findOne({ where: { is_active: true } }),
-      this.missionRepo.find({ select: ['id', 'title', 'base_points', 'status', 'assigned_to'] }),
+      this.missionRepo.find({ select: { id: true, title: true, base_points: true, status: true, assigned_to: true } }),
     ]);
 
     const records = rawRecords || [];
@@ -322,7 +322,7 @@ export class CustomerServiceService implements OnApplicationBootstrap {
     let participatedRecordIds: string[] = [];
     if (!isPrivileged) {
       const ownParticipants = await this.participantRepo.find({
-        select: ['serviceRecordId'],
+        select: { serviceRecordId: true },
         where: { userId: requesterId },
       });
       participatedRecordIds = [...new Set(ownParticipants.map((item) => item.serviceRecordId))];

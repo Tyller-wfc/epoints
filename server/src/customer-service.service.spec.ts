@@ -632,10 +632,10 @@ describe('CustomerServiceService createRecord notifications', () => {
       const center = await service.getCenter('u-2');
 
       expect(mockUserRepo.find).toHaveBeenCalledWith({
-        select: ['id', 'name', 'role', 'availability', 'enabled'],
+        select: { id: true, name: true, role: true, availability: true, enabled: true },
       });
       expect(mockMissionRepo.find).toHaveBeenCalledWith({
-        select: ['id', 'title', 'base_points', 'status', 'assigned_to'],
+        select: { id: true, title: true, base_points: true, status: true, assigned_to: true },
       });
       expect(center.archivedCount).toBe(42);
       expect(center.archivedLoaded).toBe(false);
